@@ -211,7 +211,7 @@ func fmt(_ pattern: String) -> DateFormatter {
 let localISO = fmt("yyyy-MM-dd'T'HH:mm")
 let localDay = fmt("yyyy-MM-dd")
 let hourFmt = fmt("h a")
-let dayFmt = fmt("EEE")
+let dayFmt = fmt("EEE d")   // "Thu 17": short weekday plus the day of the month
 let clockFmt = fmt("h:mm a")
 
 func fetchWeather(_ place: Place, completion: @escaping (Result<Weather, Error>) -> Void) {
