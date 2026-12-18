@@ -725,21 +725,23 @@ func dashboardView(_ wx: Weather, colWidth: CGFloat) -> NSView {
 let kioskTimeFmt = fmt("h:mm a")
 let kioskDateFmt = fmt("EEE MMM d yyyy")   // "Thu Dec 17 2026", as on the kiosk
 
-/// The top line of the dropdown: the place on the left, today's date and the time on the right
-/// (laid out like the kitchen kiosk). The time keeps ticking while the menu is open.
+/// The top line of the dropdown: the time and today's date on the left (as on the kitchen kiosk),
+/// the place on the right. The time keeps ticking while the menu is open.
 final class HeaderView: NSView {
     private let timeLabel: NSTextField, dateLabel: NSTextField
     private var timer: Timer?
     init(place: String, note: String?, width: CGFloat) {
         let h: CGFloat = 40
-        timeLabel = makeLabel("", size: 20, weight: .bold, frame: NSRect(x: width - 150, y: 12, width: 136, height: 26))
-        timeLabel.alignment = .right
-        dateLabel = makeLabel("", size: 11, color: .secondaryLabelColor, frame: NSRect(x: width - 230, y: 0, width: 216, height: 14))
-        dateLabel.alignment = .right
+        timeLabel = makeLabel("", size: 20, weight: .bold, frame: NSRect(x: 14, y: 12, width: 150, height: 26))
+        dateLabel = makeLabel("", size: 11, color: .secondaryLabelColor, frame: NSRect(x: 14, y: 0, width: 220, height: 14))
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: h))
-        addSubview(makeLabel(place, size: 20, weight: .bold, frame: NSRect(x: 14, y: 12, width: width - 180, height: 26)))
+        let placeLabel = makeLabel(place, size: 20, weight: .bold, frame: NSRect(x: 180, y: 12, width: width - 194, height: 26))
+        placeLabel.alignment = .right
+        addSubview(placeLabel)
         if let note = note {
-            addSubview(makeLabel(note, size: 11, color: .secondaryLabelColor, frame: NSRect(x: 14, y: 0, width: width - 260, height: 14)))
+            let n = makeLabel(note, size: 11, color: .secondaryLabelColor, frame: NSRect(x: 250, y: 0, width: width - 264, height: 14))
+            n.alignment = .right
+            addSubview(n)
         }
         addSubview(timeLabel); addSubview(dateLabel)
         tick()
