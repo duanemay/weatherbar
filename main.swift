@@ -309,6 +309,16 @@ struct NWSPeriod { let name: String; let start: Date; let isDaytime: Bool; let s
     var text: NWSText { NWSText(name: name, short: short, detail: detail) }
 }
 
+/// "City, ST" for a US point from the National Weather Service's /points lookup, or nil.
+func nwsTownName(lat: Double, lon: Double, _ done: @escaping (String?) -> Void) {
+    guard let url = URL(string: String(format: "https://api.weather.gov/points/%.4f,%.4f", lat, lon)) else { done(nil); return }
+    NWS.json(url) { j, _ in
+        let rel = ((j?["properties"] as? [String: Any])?["relativeLocation"] as? [String: Any])?["properties"] as? [String: Any]
+        guard let city = rel?["city"] as? String, let state = rel?["state"] as? String, !city.isEmpty else { done(nil); return }
+        done("\(city), \(state)")
+    }
+}
+
 enum NWS {
     private static let lock = NSLock()
     private static var forecastURL: [String: URL] = [:]       // place key -> gridpoint forecast URL
@@ -460,9 +470,15 @@ final class LocationResolver: NSObject, CLLocationManagerDelegate {
         guard let l = locs.last else { return }
         CLGeocoder().reverseGeocodeLocation(l) { [weak self] pms, _ in
             let p = pms?.first
-            var name = [p?.locality, p?.administrativeArea].compactMap { $0 }.joined(separator: ", ")
-            if name.isEmpty { name = String(format: "%.2f, %.2f", l.coordinate.latitude, l.coordinate.longitude) }
-            self?.onResolved?(Place(lat: l.coordinate.latitude, lon: l.coordinate.longitude, name: name, fromMac: true))
+            let name = [p?.locality, p?.administrativeArea].compactMap { $0 }.joined(separator: ", ")
+            let la = l.coordinate.latitude, lo = l.coordinate.longitude
+            if !name.isEmpty { self?.onResolved?(Place(lat: la, lon: lo, name: name, fromMac: true)); return }
+            // Apple's geocoder gave no name: ask the National Weather Service which town this is (US only),
+            // and show coordinates only if that fails too.
+            nwsTownName(lat: la, lon: lo) { town in
+                let shown = town ?? String(format: "%.2f, %.2f", la, lo)
+                DispatchQueue.main.async { self?.onResolved?(Place(lat: la, lon: lo, name: shown, fromMac: true)) }
+            }
         }
     }
     func locationManager(_ m: CLLocationManager, didFailWithError e: Error) { onFailed?(e.localizedDescription) }
@@ -706,6 +722,46 @@ func dashboardView(_ wx: Weather, colWidth: CGFloat) -> NSView {
     return column([top, alertsBand(wx.alerts, width: colWidth * 2), bottom].compactMap { $0 }, width: colWidth * 2)
 }
 
+let kioskTimeFmt = fmt("h:mm a")
+let kioskDateFmt = fmt("EEE MMM d yyyy")   // "Thu Dec 17 2026", as on the kiosk
+
+/// The top line of the dropdown: the place on the left, today's date and the time on the right
+/// (laid out like the kitchen kiosk). The time keeps ticking while the menu is open.
+final class HeaderView: NSView {
+    private let timeLabel: NSTextField, dateLabel: NSTextField
+    private var timer: Timer?
+    init(place: String, note: String?, width: CGFloat) {
+        let h: CGFloat = 40
+        timeLabel = makeLabel("", size: 20, weight: .bold, frame: NSRect(x: width - 150, y: 12, width: 136, height: 26))
+        timeLabel.alignment = .right
+        dateLabel = makeLabel("", size: 11, color: .secondaryLabelColor, frame: NSRect(x: width - 230, y: 0, width: 216, height: 14))
+        dateLabel.alignment = .right
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: h))
+        addSubview(makeLabel(place, size: 20, weight: .bold, frame: NSRect(x: 14, y: 12, width: width - 180, height: 26)))
+        if let note = note {
+            addSubview(makeLabel(note, size: 11, color: .secondaryLabelColor, frame: NSRect(x: 14, y: 0, width: width - 260, height: 14)))
+        }
+        addSubview(timeLabel); addSubview(dateLabel)
+        tick()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    @objc func tick() {
+        let now = Date()
+        timeLabel.stringValue = kioskTimeFmt.string(from: now)
+        dateLabel.stringValue = kioskDateFmt.string(from: now)
+    }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        timer?.invalidate(); timer = nil
+        guard window != nil else { return }
+        tick()
+        // A menu runs its own event loop, so the timer must run in the common modes to fire while it is open.
+        let t = Timer(timeInterval: 1, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+}
+
 func sectionHeader(_ title: String) -> NSMenuItem {
     if #available(macOS 14.0, *) { return NSMenuItem.sectionHeader(title: title) }
     let mi = NSMenuItem(title: title, action: nil, keyEquivalent: ""); mi.isEnabled = false
@@ -719,15 +775,7 @@ func viewItem(_ v: NSView) -> NSMenuItem { let mi = NSMenuItem(); mi.view = v; r
 func populate(_ menu: NSMenu, place: Place, note: String?, weather last: Weather?, lastError: String?, target: AnyObject?) {
     menu.removeAllItems()
     let w = Config.menuWidth
-    let titleText = place.name + (place.fromMac ? "  (this Mac's location)" : "")
-    let title = NSMenuItem(title: titleText, action: nil, keyEquivalent: ""); title.isEnabled = false
-    title.attributedTitle = NSAttributedString(string: titleText, attributes: [.font: NSFont.boldSystemFont(ofSize: 14)])
-    menu.addItem(title)
-    if let note = note {
-        let n = NSMenuItem(title: note, action: nil, keyEquivalent: ""); n.isEnabled = false
-        n.attributedTitle = NSAttributedString(string: note, attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor])
-        menu.addItem(n)
-    }
+    menu.addItem(viewItem(HeaderView(place: place.name, note: note ?? (place.fromMac ? "This Mac's location" : nil), width: w * 2)))
     if let wx = last {
         menu.addItem(viewItem(dashboardView(wx, colWidth: w)))
         menu.addItem(.separator())
@@ -1212,7 +1260,8 @@ if let i = CommandLine.arguments.firstIndex(of: "--render"), i + 1 < CommandLine
     guard let wx = fetched else { print("fetch failed"); exit(1) }
     _ = NSApplication.shared
     NSApp.appearance = NSAppearance(named: CommandLine.arguments.contains("--light") ? .aqua : .darkAqua)
-    let container = dashboardView(wx, colWidth: Config.menuWidth)
+    let container = column([HeaderView(place: fixedPlace.name, note: "This Mac's location", width: Config.menuWidth * 2),
+                            dashboardView(wx, colWidth: Config.menuWidth)], width: Config.menuWidth * 2)
     let w = container.frame.width, total = container.frame.height
     let bg = NSView(frame: container.frame); bg.wantsLayer = true
     bg.layer?.backgroundColor = (CommandLine.arguments.contains("--light") ? NSColor.white : NSColor(white: 0.13, alpha: 1)).cgColor
