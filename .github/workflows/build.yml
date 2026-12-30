@@ -84,6 +84,15 @@ jobs:
           fi
           /usr/libexec/PlistBuddy -c "Print :WBBuildDate" "$APP/Contents/Info.plist"
 
+      - name: Single-instance test
+        # Also checks the upgrade from 1.19, the last release that allowed several copies.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.19 --repo "$GITHUB_REPOSITORY" --pattern 'WeatherBar-1.19.zip' --dir "$RUNNER_TEMP"
+          ditto -x -k "$RUNNER_TEMP/WeatherBar-1.19.zip" "$RUNNER_TEMP/legacy"
+          LEGACY_APP="$RUNNER_TEMP/legacy/WeatherBar.app" ./tests/single-instance.sh build/WeatherBar.app
+
       - name: Smoke test (live weather fetch)
         # Network-dependent; reports but does not fail the build if Open-Meteo is unreachable.
         continue-on-error: true

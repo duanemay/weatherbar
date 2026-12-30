@@ -1028,13 +1028,117 @@ func installAndRelaunch(staged newApp: URL, replacing appURL: URL, quit: () -> V
     fi
     rm -rf "$(dirname "$new")"
     xattr -dr com.apple.quarantine "$old" 2>/dev/null
-    open "$old"
+    open -n "$old"
     """
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/bin/sh")
     p.arguments = ["-c", script, "weatherbar-update", String(ProcessInfo.processInfo.processIdentifier), appURL.path, newApp.path]
     try p.run()
     quit()
+}
+
+/// Opens the app at `appURL` once this process has exited. Opening it first would make the new copy see
+/// this one, decide WeatherBar is already running, and quit.
+func openAfterExit(_ appURL: URL) throws {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/sh")
+    p.arguments = ["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; open -n \"$2\"",
+                   "weatherbar-reopen", String(ProcessInfo.processInfo.processIdentifier), appURL.path]
+    try p.run()
+}
+
+// MARK: - Single instance
+
+/// Lets one WeatherBar run at a time per user. The running copy holds an exclusive lock on a small file for
+/// as long as it lives; macOS drops the lock when the process ends, even after a crash, so it can't go stale.
+/// The file says which process holds the lock and its version. A second copy quits, unless it is a newer
+/// version, in which case it replaces the running one (an update, or a newer download opened by hand).
+enum SingleInstance {
+    static var lockURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/WeatherBar/instance.lock")
+    }
+
+    /// Returns when this process may run; exits it when another copy should keep running.
+    static func claim() {
+        let url = lockURL
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // O_CLOEXEC: the update script this app starts must not inherit the lock and keep it held.
+        // The descriptor is deliberately never closed.
+        let fd = open(url.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { NSLog("WeatherBar: can't open %@; running without the single-instance check", url.path); return }
+
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK else { NSLog("WeatherBar: lock failed (errno %d)", errno); return }
+            guard let holder = readHolder(fd), isNewer(appVersion, than: holder.version),
+                  let running = NSRunningApplication(processIdentifier: holder.pid),
+                  running.bundleIdentifier == Bundle.main.bundleIdentifier else {
+                NSLog("WeatherBar: already running; this copy is quitting")
+                exit(0)
+            }
+            stop(running)
+            // Another copy may have taken the lock in the meantime; then that one stays.
+            var tries = 0
+            while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+                tries += 1
+                if tries > 20 { exit(0) }
+                usleep(100_000)
+            }
+        }
+        let line = Array("\(getpid()) \(appVersion)\n".utf8)
+        ftruncate(fd, 0)
+        pwrite(fd, line, line.count, 0)
+
+        // Versions before 1.20 don't take the lock, so look for them by bundle identifier as well.
+        if let id = Bundle.main.bundleIdentifier {
+            for other in NSRunningApplication.runningApplications(withBundleIdentifier: id)
+            where other.processIdentifier != getpid() { stop(other) }
+        }
+    }
+
+    private static func readHolder(_ fd: Int32) -> (pid: pid_t, version: String)? {
+        var buf = [UInt8](repeating: 0, count: 64)
+        let n = pread(fd, &buf, buf.count, 0)
+        guard n > 0 else { return nil }
+        let parts = String(decoding: buf[0..<n], as: UTF8.self).split(whereSeparator: { $0 == " " || $0 == "\n" })
+        guard parts.count == 2, let pid = pid_t(parts[0]), pid > 0 else { return nil }
+        return (pid, String(parts[1]))
+    }
+
+    /// Asks a copy to quit and forces it after 3 seconds (one showing an alert may ignore the request).
+    private static func stop(_ other: NSRunningApplication) {
+        let pid = other.processIdentifier
+        guard pid > 0 else { return }
+        NSLog("WeatherBar: stopping another copy (pid %d)", pid)
+        other.terminate()
+        if waitForExit(pid, seconds: 3) { return }
+        other.forceTerminate()
+        _ = waitForExit(pid, seconds: 2)
+    }
+
+    private static func waitForExit(_ pid: pid_t, seconds: Double) -> Bool {
+        let end = Date().addingTimeInterval(seconds)
+        while Date() < end {
+            if kill(pid, 0) != 0 { return true }
+            usleep(100_000)
+        }
+        return kill(pid, 0) != 0
+    }
+}
+
+/// WeatherBar 1.0-1.2 started at login through a LaunchAgent; later versions use the Login Items setting.
+/// With both in place macOS starts two copies at login, so remove the old file and keep starting at login.
+func removeOldLaunchAgent() {
+    let plist = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/LaunchAgents/com.mayhoo.weatherbar.plist")
+    guard FileManager.default.fileExists(atPath: plist.path) else { return }
+    do {
+        if SMAppService.mainApp.status != .enabled { try SMAppService.mainApp.register() }
+        try FileManager.default.removeItem(at: plist)
+        NSLog("WeatherBar: removed the old LaunchAgent")
+    } catch {
+        NSLog("WeatherBar: left the old LaunchAgent in place: %@", error.localizedDescription)
+    }
 }
 
 // MARK: - Settings + About windows
@@ -1439,9 +1543,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do {
             if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
             do { try fm.moveItem(at: src, to: dest) } catch { try fm.copyItem(at: src, to: dest) }
-            NSWorkspace.shared.openApplication(at: dest, configuration: NSWorkspace.OpenConfiguration()) { _, _ in
-                DispatchQueue.main.async { NSApp.terminate(nil) }
-            }
+            try openAfterExit(dest)
+            NSApp.terminate(nil)
         } catch {
             inform("Couldn't move WeatherBar", error.localizedDescription)
         }
@@ -1647,6 +1750,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func quit() { NSApp.terminate(nil) }
 }
 
+SingleInstance.claim()   // exits here if WeatherBar is already running; the test modes above are exempt
+removeOldLaunchAgent()
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)   // menu bar only, no Dock icon
 let delegate = AppDelegate()
