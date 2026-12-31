@@ -93,6 +93,20 @@ left untouched.
 The new copy is unpacked beside the old one. After WeatherBar quits, a short script swaps the two,
 restores the old copy if the swap fails, and relaunches.
 
+## One copy at a time
+
+The running app holds a lock on `~/Library/Application Support/WeatherBar/instance.lock`, which also
+records its process id and version. macOS releases the lock when the process ends, even after a crash.
+
+- A second copy of the same or an older version quits at once.
+- A newer version asks the running copy to quit (and forces it after 3 seconds), then takes over.
+- Versions before 1.20 don't use the lock, so 1.20 and later also find them by bundle identifier and
+  stop them at launch.
+- The command-line test modes don't take the lock.
+
+Anything that relaunches the app has to wait for the old process to exit first, as the update script
+does. `tests/single-instance.sh` checks all of this against a built app, and CI runs it.
+
 ## Code signing
 
 Releases from 1.14 on are signed with a self-signed **WeatherBar Code Signing** certificate, SHA-1
